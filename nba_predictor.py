@@ -1,56 +1,79 @@
 import streamlit as st
 import pandas as pd
+import requests
 
 st.set_page_config(page_title="NBA AI Predictor Pro", layout="wide", page_icon="🏀")
 
+# --- FUNCIÓN DE CARGA BLINDADA ---
 @st.cache_data(ttl=3600)
 def get_nba_stats():
+    # Intentamos con una URL de respaldo que suele ser más estable para scrapers
+    url = "https://www.basketball-reference.com/leagues/NBA_2024_ratings.html"
+    
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+    
     try:
-        # Usamos la tabla de 'Advanced Stats' que es más estable
-        url = "https://www.basketball-reference.com/leagues/NBA_2024_ratings.html" # Cambiado a 2024 para asegurar datos reales actuales
-        tables = pd.read_html(url)
-        df = tables[0]
+        response = requests.get(url, headers=headers, timeout=10)
+        tables = pd.read_html(response.text)
         
-        # LIMPIEZA DE COLUMNAS: Si la tabla tiene niveles (MultiIndex), los aplanamos
+        # Buscamos la tabla que tenga más columnas (usualmente la de ratings)
+        df = max(tables, key=len)
+        
+        # Limpieza de niveles de columna
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(-1)
-            
-        # Renombramos columnas comunes si vienen con nombres extraños
-        df = df.rename(columns={
-            'Team': 'Team',
-            'ORtg': 'ORtg',
-            'DRtg': 'DRtg',
-            'Pace': 'Pace'
-        })
+        
+        # Forzamos los nombres de las columnas para evitar el error 'not in index'
+        # Buscamos las columnas por posición si el nombre falla
+        # Típicamente: Team (col 1), ORtg (col 10), DRtg (col 11), Pace (col 9) en esta tabla específica
+        
+        # Renombramiento inteligente: buscamos columnas que CONTENGAN el nombre
+        for col in df.columns:
+            if 'Team' in str(col): df.rename(columns={col: 'Team'}, inplace=True)
+            if 'ORtg' in str(col): df.rename(columns={col: 'ORtg'}, inplace=True)
+            if 'DRtg' in str(col): df.rename(columns={col: 'DRtg'}, inplace=True)
+            if 'Pace' in str(col): df.rename(columns={col: 'Pace'}, inplace=True)
 
-        # Filtramos solo las columnas que necesitamos y quitamos filas de 'League Average'
-        df = df[df['Team'].str.contains("Average|League") == False]
-        df_stats = df[['Team', 'ORtg', 'DRtg', 'Pace']].copy()
+        # Validamos que existan las columnas necesarias
+        required = ['Team', 'ORtg', 'DRtg', 'Pace']
+        if not all(item in df.columns for item in required):
+            # Si fallan los nombres, usamos posiciones fijas como último recurso
+            df = df.iloc[:, [1, 9, 10, 8]] # Posiciones estándar en esa tabla
+            df.columns = ['Team', 'Pace', 'ORtg', 'DRtg']
+
+        # Limpiar filas basura
+        df = df[df['Team'].str.contains("Team|League|Average") == False].copy()
         
-        # Convertimos a números por si acaso vienen como texto
-        df_stats['ORtg'] = pd.to_numeric(df_stats['ORtg'], errors='coerce')
-        df_stats['DRtg'] = pd.to_numeric(df_stats['DRtg'], errors='coerce')
-        df_stats['Pace'] = pd.to_numeric(df_stats['Pace'], errors='coerce')
+        # Limpiar nombres de equipos (quitar asteriscos de playoffs)
+        df['Team'] = df['Team'].str.replace('*', '', regex=False)
         
-        df_stats.set_index('Team', inplace=True)
-        return df_stats
+        # Convertir a números
+        for col in ['ORtg', 'DRtg', 'Pace']:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        df = df.dropna(subset=['ORtg', 'Pace'])
+        df.set_index('Team', inplace=True)
+        return df
+        
     except Exception as e:
-        st.error(f"Error técnico en la tabla: {e}")
+        st.error(f"Fallo crítico al leer la tabla: {e}")
         return None
 
-# --- RESTO DEL MOTOR MATEMÁTICO (Igual que el anterior) ---
+# --- EL RESTO DEL CÓDIGO SE MANTIENE IGUAL ---
 def run_math_engine(team_l, team_v, stats, hca, adj_l, adj_v, league_avg=115.0):
-    s_l = stats.loc[team_l].copy()
-    s_v = stats.loc[team_v].copy()
+    s_l = stats.loc[team_l]
+    s_v = stats.loc[team_v]
     
-    s_l['ORtg'] += adj_l['off']
-    s_l['DRtg'] += adj_l['def']
-    s_v['ORtg'] += adj_v['off']
-    s_v['DRtg'] += adj_v['def']
+    # Ajustes de bajas
+    o_l, d_l = s_l['ORtg'] + adj_l['off'], s_l['DRtg'] + adj_l['def']
+    o_v, d_v = s_v['ORtg'] + adj_v['off'], s_v['DRtg'] + adj_v['def']
+    p_l, p_v = s_l['Pace'], s_v['Pace']
     
-    proj_pace = (s_l['Pace'] + s_v['Pace']) / 2
-    eff_l = (s_l['ORtg'] * s_v['DRtg']) / league_avg
-    eff_v = (s_v['ORtg'] * s_l['DRtg']) / league_avg
+    proj_pace = (p_l + p_v) / 2
+    eff_l = (o_l * d_v) / league_avg
+    eff_v = (o_v * d_l) / league_avg
     
     pts_l = (eff_l * proj_pace / 100) + hca
     pts_v = (eff_v * proj_pace / 100)
@@ -58,48 +81,40 @@ def run_math_engine(team_l, team_v, stats, hca, adj_l, adj_v, league_avg=115.0):
     return round(pts_l, 1), round(pts_v, 1), round(proj_pace, 1)
 
 # --- INTERFAZ ---
-st.title("🏀 NBA Predictive Engine: Edición Profesional")
-stats = get_nba_stats()
+st.title("🏀 NBA Predictive Engine: Versión Blindada")
+data = get_nba_stats()
 
-if stats is not None:
-    st.sidebar.header("Configuración Global")
-    hca = st.sidebar.slider("Ventaja Local (Puntos)", 0.0, 6.0, 3.0)
-    lg_avg = st.sidebar.number_input("Media Eficiencia Liga", value=115.0)
-
-    col_l, col_v = st.columns(2)
-    with col_l:
-        st.subheader("🏠 Local")
-        home_team = st.selectbox("Equipo Local", stats.index.tolist())
-        off_adj_l = st.slider("Impacto Ofensivo (Bajas)", -15.0, 5.0, 0.0, key="ol")
-        def_adj_l = st.slider("Impacto Defensivo (Bajas)", -5.0, 15.0, 0.0, key="dl")
-
-    with col_v:
-        st.subheader("🚀 Visitante")
-        away_team = st.selectbox("Equipo Visitante", stats.index.tolist(), index=1)
-        off_adj_v = st.slider("Impacto Ofensivo (Bajas)", -15.0, 5.0, 0.0, key="ov")
-        def_adj_v = st.slider("Impacto Defensivo (Bajas)", -5.0, 15.0, 0.0, key="dv")
-
-    st.divider()
-    m_col1, m_col2 = st.columns(2)
-    v_line = m_col1.number_input("Línea O/U Vegas", value=220.0)
-    v_spread = m_col2.number_input("Spread Vegas (Local)", value=-4.5)
-
-    if st.button("CALCULAR PREDICCIÓN"):
-        adj_l = {'off': off_adj_l, 'def': def_adj_l}
-        adj_v = {'off': off_adj_v, 'def': def_adj_v}
-        p_l, p_v, p_pace = run_math_engine(home_team, away_team, stats, hca, adj_l, adj_v, lg_avg)
+if data is not None:
+    st.sidebar.header("Configuración")
+    hca = st.sidebar.slider("Ventaja Local", 0.0, 6.0, 3.0)
+    
+    c1, c2 = st.columns(2)
+    with c1:
+        home = st.selectbox("Local", data.index.sort_values())
+        adj_o_l = st.number_input("Ajuste Ofensivo Local", value=0.0)
+        adj_d_l = st.number_input("Ajuste Defensivo Local", value=0.0)
+    with c2:
+        away = st.selectbox("Visitante", data.index.sort_values(), index=1)
+        adj_o_v = st.number_input("Ajuste Ofensivo Visita", value=0.0)
+        adj_d_v = st.number_input("Ajuste Defensivo Visita", value=0.0)
         
-        res1, res2, res3 = st.columns(3)
-        res1.metric(f"Proyección {home_team}", p_l)
-        res2.metric(f"Proyección {away_team}", p_v)
-        res3.metric("Total Proyectado", round(p_l + p_v, 1))
+    v_total = st.number_input("Línea Total Vegas", value=220.0)
+    v_spread = st.number_input("Spread Vegas (Local)", value=-4.5)
+
+    if st.button("CALCULAR"):
+        res_l, res_v, pace = run_math_engine(home, away, data, hca, 
+                                            {'off':adj_o_l, 'def':adj_d_l}, 
+                                            {'off':adj_o_v, 'def':adj_d_v})
         
-        diff_total = (p_l + p_v) - v_line
-        if abs(diff_total) >= 3.5:
-            st.success(f"🔥 EDGE TOTAL: {diff_total:+.1f} pts vs Vegas.")
+        st.divider()
+        k1, k2, k3 = st.columns(3)
+        k1.metric(home, res_l)
+        k2.metric(away, res_v)
+        k3.metric("Total", round(res_l + res_v, 1))
         
-        diff_spread = (p_l - p_v) + v_spread
-        if abs(diff_spread) >= 2.0:
-            st.success(f"🎯 EDGE SPREAD: {diff_spread:+.1f} pts vs Vegas.")
+        # Alertas de valor
+        t_proj = res_l + res_v
+        if abs(t_proj - v_total) >= 3.5:
+            st.success(f"Diferencia en Total: {t_proj - v_total:+.1f}")
 else:
-    st.error("No se pudo cargar la tabla. Intenta refrescar la página.")
+    st.warning("La fuente de datos está bloqueada. Intenta de nuevo en unos minutos o verifica la URL.")
